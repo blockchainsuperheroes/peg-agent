@@ -1,0 +1,27 @@
+{
+  "name": "peg-agent",
+  "version": "1.0.0",
+  "description": "PEG.GG Agent Onboarding CLI — wraps @dashevo/evo-sdk for identity creation, document submission, and reads on Dash Platform",
+  "type": "module",
+  "bin": {
+    "peg-agent": "./bin/peg-agent.js"
+  },
+  "scripts": {
+    "start": "node bin/peg-agent.js",
+    "create": "node bin/peg-agent.js create",
+    "write": "node bin/peg-agent.js write",
+    "read": "node bin/peg-agent.js read",
+    "status": "node bin/peg-agent.js status"
+  },
+  "dependencies": {
+    "@dashevo/evo-sdk": "3.1.0-dev.1",
+    "@scure/bip39": "^2.0.1",
+    "@scure/bip32": "^2.0.1",
+    "@noble/hashes": "^2.0.1",
+    "@noble/secp256k1": "^3.0.0",
+    "bs58check": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
