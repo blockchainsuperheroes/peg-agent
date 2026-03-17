@@ -262,19 +262,20 @@ async function cmdRead(flags, positional) {
     return;
   }
 
-  // Build where clauses
+  // Build where clauses — must use indexed fields only.
+  // The agentFile contract has indices on 'filename' (unique) and 'createdAt'.
+  // Platform does NOT support $ownerId or $createdAt system properties in where
+  // unless the contract schema explicitly indexes them.
   const where = [];
   const orderBy = [];
 
-  if (flags.owner) {
-    where.push(['$ownerId', '==', flags.owner]);
-    where.push(['$createdAt', '>', 0]);
-    orderBy.push(['$ownerId', 'asc'], ['$createdAt', 'desc']);
-  } else if (config.identityId && !flags['all']) {
-    // Default: query own documents
-    where.push(['$ownerId', '==', config.identityId]);
-    where.push(['$createdAt', '>', 0]);
-    orderBy.push(['$ownerId', 'asc'], ['$createdAt', 'desc']);
+  if (flags.filename) {
+    // Query by specific filename (uses byFilename index)
+    where.push(['filename', '==', flags.filename]);
+  } else {
+    // Query by createdAt index (returns all docs, sorted by time)
+    where.push(['createdAt', '>', 0]);
+    orderBy.push(['createdAt', 'asc']);
   }
 
   const limit = parseInt(flags.limit || '20', 10);
