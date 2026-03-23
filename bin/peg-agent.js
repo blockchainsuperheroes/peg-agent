@@ -211,8 +211,7 @@ async function cmdWrite(flags) {
     process.exit(1);
   }
 
-  const keys = deriveKeys(config.mnemonic, network);
-  // Use authHigh key (key ID 1) for document operations
+  // Pass mnemonic directly — submitDocument auto-matches the correct key
   const signingKeyId = parseInt(flags['key-id'] || '1', 10);
 
   try {
@@ -221,7 +220,7 @@ async function cmdWrite(flags) {
       flags.type,
       config.identityId,
       data,
-      keys.authHigh.wif,
+      config.mnemonic,
       signingKeyId,
       network
     );
