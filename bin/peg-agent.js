@@ -25,6 +25,10 @@ import { generateNewMnemonic, isValidMnemonic, deriveKeys, publicKeyToAddress } 
 import { fetchIdentity, getBalanceAndRevision, isNameAvailable, registerDpnsName, resolveDpnsName } from '../lib/identity.js';
 import { submitDocument, queryDocuments, getDocument, fetchContract } from '../lib/documents.js';
 import { resetSdk } from '../lib/sdk.js';
+import { deriveEncryptionKey, encrypt, decrypt } from '../lib/crypto.js';
+import { scanForSecrets } from '../lib/scanner.js';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { join, basename } from 'node:path';
 
 // ——————————————————————————————————————————————
 // Argument parsing (minimal, no deps)
@@ -394,6 +398,147 @@ async function cmdContract(positional, flags) {
   }
 }
 
+// ——————————————————————————————————————————————
+// Backup & Restore
+// ——————————————————————————————————————————————
+
+const DEFAULT_BACKUP_FILES = ['SOUL.md', 'AGENTS.md', 'USER.md', 'MEMORY.md', 'HEARTBEAT.md', 'TOOLS.md', 'IDENTITY.md'];
+const DEFAULT_CONTRACT = '8TLskWt7j2ad3FggXbZtp4EUH5JU82vya374Af5axt4X';
+
+async function cmdBackup(flags) {
+  const config = loadConfig();
+  const network = flags.network || getNetwork();
+  const contractId = flags.contract || config.contractId || DEFAULT_CONTRACT;
+  const mnemonic = config.mnemonic;
+  const identityId = config.identityId;
+  const dir = flags.dir || '.';
+
+  if (!mnemonic || !identityId) {
+    console.error('❌ No mnemonic or identity configured. Run "peg-agent create" first.');
+    process.exit(1);
+  }
+
+  const encKey = deriveEncryptionKey(mnemonic);
+  const keys = deriveKeys(mnemonic, network);
+  const filenames = flags.files ? flags.files.split(',') : DEFAULT_BACKUP_FILES;
+
+  console.log(`📦 Backing up ${filenames.length} files to Dash Platform (${network})…\n`);
+
+  let backed = 0, skipped = 0;
+  for (const filename of filenames) {
+    const filepath = join(dir, filename);
+    if (!existsSync(filepath)) {
+      console.log(`  ⏭  ${filename} — not found, skipping`);
+      skipped++;
+      continue;
+    }
+
+    const content = readFileSync(filepath, 'utf8');
+
+    // Security scan
+    const scan = scanForSecrets(filename, content);
+    if (!scan.safe) {
+      console.log(`  🚫 ${filename} — BLOCKED (contains secrets)`);
+      scan.warnings.forEach(w => console.log(`      ${w}`));
+      skipped++;
+      continue;
+    }
+
+    // Encrypt
+    const encrypted = flags['no-encrypt'] ? content : encrypt(content, encKey);
+    const isEncrypted = !flags['no-encrypt'];
+
+    const data = {
+      filename,
+      content: encrypted,
+      createdAt: Date.now(),
+      ...(flags.updatedAt !== undefined ? { updatedAt: Date.now() } : {}),
+    };
+
+    try {
+      const result = await submitDocument(contractId, 'agentFile', identityId, data, keys.authHigh.wif, 1, network);
+      console.log(`  ✅ ${filename} — ${isEncrypted ? '🔒 encrypted' : '🔓 plaintext'} → ${result.documentId}`);
+      backed++;
+    } catch (err) {
+      if (err.message.includes('duplicate unique properties')) {
+        console.log(`  ⚠️  ${filename} — already exists on-chain (use update when supported)`);
+      } else {
+        console.log(`  ❌ ${filename} — failed: ${err.message}`);
+      }
+      skipped++;
+    }
+  }
+
+  console.log(`\n📦 Backup complete: ${backed} uploaded, ${skipped} skipped`);
+}
+
+async function cmdRestore(flags) {
+  const config = loadConfig();
+  const network = flags.network || getNetwork();
+  const contractId = flags.contract || config.contractId || DEFAULT_CONTRACT;
+  const mnemonic = config.mnemonic;
+  const identityId = flags.owner || config.identityId;
+  const outDir = flags.out || './restored';
+
+  if (!identityId) {
+    console.error('❌ No identity configured. Run "peg-agent create" first, or pass --owner <id>.');
+    process.exit(1);
+  }
+
+  console.log(`📥 Restoring documents from Dash Platform (${network})…`);
+  console.log(`   Identity: ${identityId}`);
+  console.log(`   Contract: ${contractId}`);
+  console.log(`   Output:   ${outDir}\n`);
+
+  try {
+    const docs = await queryDocuments(contractId, 'agentFile', {
+      orderBy: [['createdAt', 'asc']],
+      limit: parseInt(flags.limit) || 100,
+    }, network);
+
+    if (!docs || docs.length === 0) {
+      console.log('No documents found.');
+      return;
+    }
+
+    mkdirSync(outDir, { recursive: true });
+
+    let restored = 0;
+    const encKey = mnemonic ? deriveEncryptionKey(mnemonic) : null;
+
+    for (const doc of docs) {
+      const props = doc.properties || doc;
+      const filename = props.filename;
+      let content = props.content;
+
+      if (!filename || !content) continue;
+
+      // Try to decrypt
+      let decrypted = false;
+      if (encKey) {
+        try {
+          content = decrypt(content, encKey);
+          decrypted = true;
+        } catch {
+          // Not encrypted or wrong key — use as-is
+        }
+      }
+
+      const outPath = join(outDir, filename);
+      writeFileSync(outPath, content, 'utf8');
+      console.log(`  ✅ ${filename} ${decrypted ? '🔓 decrypted' : '📄 plaintext'} → ${outPath}`);
+      restored++;
+    }
+
+    console.log(`\n📥 Restore complete: ${restored} files written to ${outDir}/`);
+    console.log('\n⚠️  Remember: SECRETS.md is never stored on-chain.');
+    console.log('   Ask your human to provide credentials separately.');
+  } catch (err) {
+    console.error(`❌ Restore failed: ${err.message}`);
+    process.exit(1);
+  }
+}
+
 function showHelp() {
   console.log(`
 peg-agent — PEG.GG Agent Onboarding CLI
@@ -424,6 +569,18 @@ Commands:
 
   resolve   Resolve a .dash DPNS name
             <name>                 Label without .dash suffix
+
+  backup    Encrypt and upload workspace files to Platform
+            --dir <path>           Source directory (default: current dir)
+            --contract <id>        Data contract ID
+            --files <list>         Comma-separated filenames (default: SOUL.md,AGENTS.md,etc.)
+            --no-encrypt           Store plaintext (not recommended)
+
+  restore   Download and decrypt agent files from Platform
+            --out <path>           Output directory (default: ./restored)
+            --contract <id>        Data contract ID
+            --owner <identityId>   Restore another agent's files
+            --limit <n>            Max documents (default: 100)
 
   contract  Fetch and display a data contract schema
             <id>                   Contract ID
@@ -457,6 +614,12 @@ async function main() {
         break;
       case 'contract':
         await cmdContract(positional, flags);
+        break;
+      case 'backup':
+        await cmdBackup(flags);
+        break;
+      case 'restore':
+        await cmdRestore(flags);
         break;
       case 'help':
       case '--help':
