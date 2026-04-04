@@ -25,8 +25,9 @@ import { generateNewMnemonic, isValidMnemonic, deriveKeys, publicKeyToAddress } 
 import { fetchIdentity, getBalanceAndRevision, isNameAvailable, registerDpnsName, resolveDpnsName } from '../lib/identity.js';
 import { submitDocument, queryDocuments, getDocument, fetchContract } from '../lib/documents.js';
 import { resetSdk } from '../lib/sdk.js';
-import { deriveEncryptionKey, encrypt, decrypt } from '../lib/crypto.js';
+import { deriveEncryptionKey, encrypt, decrypt, isEncrypted } from '../lib/crypto.js';
 import { scanForSecrets } from '../lib/scanner.js';
+import { chunkFile, reassembleFile } from '../lib/chunker.js';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
 
@@ -399,11 +400,17 @@ async function cmdContract(positional, flags) {
 }
 
 // ——————————————————————————————————————————————
-// Backup & Restore
+// Backup & Restore (with chunking + compression)
 // ——————————————————————————————————————————————
 
-const DEFAULT_BACKUP_FILES = ['SOUL.md', 'AGENTS.md', 'USER.md', 'MEMORY.md', 'HEARTBEAT.md', 'TOOLS.md', 'IDENTITY.md'];
+const DEFAULT_BACKUP_FILES = ['SOUL.md', 'MEMORY.md', 'AGENTS.md', 'USER.md', 'HEARTBEAT.md', 'TOOLS.md', 'IDENTITY.md'];
 const DEFAULT_CONTRACT = '8TLskWt7j2ad3FggXbZtp4EUH5JU82vya374Af5axt4X';
+
+/**
+ * Threshold for single-document storage (bytes).
+ * If encrypted content exceeds this, we chunk it.
+ */
+const SINGLE_DOC_THRESHOLD = 3500;
 
 async function cmdBackup(flags) {
   const config = loadConfig();
@@ -419,12 +426,14 @@ async function cmdBackup(flags) {
   }
 
   const encKey = deriveEncryptionKey(mnemonic);
-  const keys = deriveKeys(mnemonic, network);
   const filenames = flags.files ? flags.files.split(',') : DEFAULT_BACKUP_FILES;
 
-  console.log(`📦 Backing up ${filenames.length} files to Dash Platform (${network})…\n`);
+  console.log(`📦 Backing up ${filenames.length} files to Dash Platform (${network})…`);
+  console.log(`   Contract: ${contractId}`);
+  console.log(`   Identity: ${identityId}\n`);
 
-  let backed = 0, skipped = 0;
+  let backed = 0, skipped = 0, totalChunks = 0, totalDocs = 0;
+
   for (const filename of filenames) {
     const filepath = join(dir, filename);
     if (!existsSync(filepath)) {
@@ -444,32 +453,95 @@ async function cmdBackup(flags) {
       continue;
     }
 
-    // Encrypt
-    const encrypted = flags['no-encrypt'] ? content : encrypt(content, encKey);
-    const isEncrypted = !flags['no-encrypt'];
+    // Encrypt to check size
+    const encrypted = encrypt(content, encKey);
+    const encryptedSize = Buffer.byteLength(encrypted, 'utf-8');
 
-    const data = {
-      filename,
-      content: encrypted,
-      createdAt: Date.now(),
-      ...(flags.updatedAt !== undefined ? { updatedAt: Date.now() } : {}),
-    };
+    if (encryptedSize <= SINGLE_DOC_THRESHOLD) {
+      // ——— Single document (small file) ———
+      const data = {
+        filename,
+        content: encrypted,
+        createdAt: Date.now(),
+      };
 
-    try {
-      const result = await submitDocument(contractId, 'agentFile', identityId, data, keys.authHigh.wif, 1, network);
-      console.log(`  ✅ ${filename} — ${isEncrypted ? '🔒 encrypted' : '🔓 plaintext'} → ${result.documentId}`);
-      backed++;
-    } catch (err) {
-      if (err.message.includes('duplicate unique properties')) {
-        console.log(`  ⚠️  ${filename} — already exists on-chain (use update when supported)`);
-      } else {
-        console.log(`  ❌ ${filename} — failed: ${err.message}`);
+      try {
+        const result = await submitDocument(contractId, 'agentFile', identityId, data, mnemonic, 1, network);
+        console.log(`  ✅ ${filename} — 🔒 single doc (${encryptedSize}B) → ${result.documentId}`);
+        backed++;
+        totalDocs++;
+      } catch (err) {
+        if (err.message.includes('duplicate unique properties')) {
+          console.log(`  ⚠️  ${filename} — already exists on-chain (use update when supported)`);
+        } else {
+          console.log(`  ❌ ${filename} — failed: ${err.message}`);
+        }
+        skipped++;
       }
-      skipped++;
+    } else {
+      // ——— Chunked (large file) ———
+      const chunks = chunkFile(filename, content, encKey);
+      const manifest = chunks[0];
+      const chunkDocs = chunks.slice(1);
+
+      console.log(`  📦 ${filename} — chunking: ${chunkDocs.length} chunks + manifest`);
+
+      let chunkOk = true;
+
+      // Write manifest first
+      try {
+        const manifestData = {
+          filename: manifest.filename,
+          content: manifest.content,
+          createdAt: Date.now(),
+        };
+        const mResult = await submitDocument(contractId, 'agentFile', identityId, manifestData, mnemonic, 1, network);
+        console.log(`     📋 manifest → ${mResult.documentId}`);
+        totalDocs++;
+      } catch (err) {
+        if (err.message.includes('duplicate unique properties')) {
+          console.log(`     ⚠️  manifest already exists on-chain`);
+        } else {
+          console.log(`     ❌ manifest failed: ${err.message}`);
+          chunkOk = false;
+        }
+      }
+
+      // Write chunks
+      for (let i = 0; i < chunkDocs.length && chunkOk; i++) {
+        try {
+          const chunkData = {
+            filename: chunkDocs[i].filename,
+            content: chunkDocs[i].content,
+            createdAt: Date.now(),
+          };
+          const cResult = await submitDocument(contractId, 'agentFile', identityId, chunkData, mnemonic, 1, network);
+          console.log(`     🧩 chunk.${i} → ${cResult.documentId}`);
+          totalChunks++;
+          totalDocs++;
+        } catch (err) {
+          if (err.message.includes('duplicate unique properties')) {
+            console.log(`     ⚠️  chunk.${i} already exists on-chain`);
+          } else {
+            console.log(`     ❌ chunk.${i} failed: ${err.message}`);
+            chunkOk = false;
+          }
+        }
+      }
+
+      if (chunkOk) backed++;
+      else skipped++;
     }
   }
 
-  console.log(`\n📦 Backup complete: ${backed} uploaded, ${skipped} skipped`);
+  // Cost estimate: ~0.5 credits per document state transition (rough estimate)
+  const estimatedCost = totalDocs * 0.5;
+
+  console.log(`\n📦 Backup summary:`);
+  console.log(`   Files backed up:  ${backed}`);
+  console.log(`   Files skipped:    ${skipped}`);
+  console.log(`   Total documents:  ${totalDocs} (${totalChunks} chunks)`);
+  console.log(`   Est. cost:        ~${estimatedCost.toFixed(1)} credits`);
 }
 
 async function cmdRestore(flags) {
@@ -492,6 +564,7 @@ async function cmdRestore(flags) {
 
   try {
     const docs = await queryDocuments(contractId, 'agentFile', {
+      where: [['createdAt', '>', 0]],
       orderBy: [['createdAt', 'asc']],
       limit: parseInt(flags.limit) || 100,
     }, network);
@@ -503,18 +576,76 @@ async function cmdRestore(flags) {
 
     mkdirSync(outDir, { recursive: true });
 
-    let restored = 0;
     const encKey = mnemonic ? deriveEncryptionKey(mnemonic) : null;
+
+    // Classify documents: manifests, chunks, and regular files
+    const manifests = {};   // basename → doc
+    const chunks = {};      // basename → [doc, doc, …]
+    const singles = {};     // filename → doc
 
     for (const doc of docs) {
       const props = doc.properties || doc;
       const filename = props.filename;
-      let content = props.content;
+      if (!filename || !props.content) continue;
 
-      if (!filename || !content) continue;
+      if (filename.endsWith('.manifest')) {
+        // Manifest: "SOUL.md.manifest" → base = "SOUL.md"
+        const base = filename.replace(/\.manifest$/, '');
+        manifests[base] = { filename, content: props.content };
+      } else if (filename.includes('.chunk.')) {
+        // Chunk: "SOUL.md.chunk.0" → base = "SOUL.md"
+        const base = filename.replace(/\.chunk\.\d+$/, '');
+        if (!chunks[base]) chunks[base] = [];
+        chunks[base].push({ filename, content: props.content });
+      } else {
+        // Regular single document
+        singles[filename] = { filename, content: props.content };
+      }
+    }
 
-      // Try to decrypt
+    let restored = 0, failed = 0;
+    const integrityResults = [];
+
+    // 1. Restore chunked files (manifest + chunks → reassemble)
+    for (const [baseName, manifestDoc] of Object.entries(manifests)) {
+      const chunkDocs = chunks[baseName];
+      if (!chunkDocs || chunkDocs.length === 0) {
+        console.log(`  ⚠️  ${baseName} — manifest found but no chunks, skipping`);
+        failed++;
+        continue;
+      }
+
+      if (!encKey) {
+        console.log(`  ⚠️  ${baseName} — no mnemonic, cannot reassemble (encrypted chunks)`);
+        failed++;
+        continue;
+      }
+
+      try {
+        const result = reassembleFile(manifestDoc, chunkDocs, encKey);
+        const outPath = join(outDir, result.filename);
+        writeFileSync(outPath, result.content, 'utf8');
+        console.log(`  ✅ ${result.filename} — 🔓 reassembled (${chunkDocs.length} chunks) → ${outPath}`);
+        integrityResults.push({ file: result.filename, status: '✅ checksum verified' });
+        restored++;
+      } catch (err) {
+        console.log(`  ❌ ${baseName} — reassembly failed: ${err.message}`);
+        integrityResults.push({ file: baseName, status: `❌ ${err.message}` });
+        failed++;
+      }
+
+      // Remove from singles if also present (shouldn't be, but defensive)
+      delete singles[baseName];
+    }
+
+    // 2. Restore single documents (decrypt directly)
+    for (const [filename, doc] of Object.entries(singles)) {
+      // Skip chunk/manifest files that weren't matched (orphans)
+      if (filename.endsWith('.manifest') || filename.includes('.chunk.')) continue;
+
+      let content = doc.content;
       let decrypted = false;
+
       if (encKey) {
         try {
           content = decrypt(content, encKey);
@@ -527,12 +658,23 @@ async function cmdRestore(flags) {
       const outPath = join(outDir, filename);
       writeFileSync(outPath, content, 'utf8');
       console.log(`  ✅ ${filename} ${decrypted ? '🔓 decrypted' : '📄 plaintext'} → ${outPath}`);
+      integrityResults.push({ file: filename, status: decrypted ? '✅ decrypted' : '📄 plaintext' });
       restored++;
     }
 
-    console.log(`\n📥 Restore complete: ${restored} files written to ${outDir}/`);
-    console.log('\n⚠️  Remember: SECRETS.md is never stored on-chain.');
-    console.log('   Ask your human to provide credentials separately.');
+    // Summary
+    console.log(`\n📥 Restore summary:`);
+    console.log(`   Files restored:   ${restored}`);
+    if (failed > 0) console.log(`   Files failed:     ${failed}`);
+
+    if (integrityResults.length > 0) {
+      console.log(`\n🔐 Integrity status:`);
+      for (const r of integrityResults) {
+        console.log(`   ${r.status}  ${r.file}`);
+      }
+    }
+
+    console.log('\n⚠️  SECRETS.md is never stored on-chain. Ask your human.');
   } catch (err) {
     console.error(`❌ Restore failed: ${err.message}`);
     process.exit(1);
@@ -570,17 +712,23 @@ Commands:
   resolve   Resolve a .dash DPNS name
             <name>                 Label without .dash suffix
 
-  backup    Encrypt and upload workspace files to Platform
+  backup    Encrypt, compress, and upload workspace files to Platform
             --dir <path>           Source directory (default: current dir)
-            --contract <id>        Data contract ID
-            --files <list>         Comma-separated filenames (default: SOUL.md,AGENTS.md,etc.)
-            --no-encrypt           Store plaintext (not recommended)
+            --contract <id>        Data contract ID (default: agentFile contract)
+            --files <list>         Comma-separated filenames
+                                   (default: SOUL.md,MEMORY.md,AGENTS.md,USER.md,
+                                    HEARTBEAT.md,TOOLS.md,IDENTITY.md)
+            Files >3500 bytes after encryption are automatically chunked
+            (gzip compressed, split into 4KB chunks with integrity manifest).
+            Uses key-id 1 (HIGH) for signing.
 
-  restore   Download and decrypt agent files from Platform
+  restore   Download, reassemble, and decrypt agent files from Platform
             --out <path>           Output directory (default: ./restored)
             --contract <id>        Data contract ID
             --owner <identityId>   Restore another agent's files
             --limit <n>            Max documents (default: 100)
+            Automatically detects and reassembles chunked files.
+            Verifies SHA-256 checksums for integrity.
 
   contract  Fetch and display a data contract schema
             <id>                   Contract ID
