@@ -42,7 +42,14 @@ function parseArgs(argv) {
 
   for (let i = 1; i < args.length; i++) {
     if (args[i].startsWith('--')) {
-      const key = args[i].slice(2);
+      const raw = args[i].slice(2);
+      // Support --key=value as well as --key value and bare --key
+      const eq = raw.indexOf('=');
+      if (eq !== -1) {
+        flags[raw.slice(0, eq)] = raw.slice(eq + 1);
+        continue;
+      }
+      const key = raw;
       const next = args[i + 1];
       if (next && !next.startsWith('--')) {
         flags[key] = next;
@@ -216,6 +223,31 @@ async function cmdWrite(flags) {
     process.exit(1);
   }
 
+  // --encrypt [field]: encrypt one field value before writing (client-side, AES-256-GCM,
+  // key derived from your mnemonic via HKDF). The ciphertext is what lands on Platform —
+  // nodes store it but cannot read it. Default field is "content". Pass --encrypt=fieldname
+  // to encrypt a different field. Use --encrypt-all to encrypt every string field.
+  const encryptField = flags['encrypt'] === true ? 'content'
+    : (typeof flags['encrypt'] === 'string' ? flags['encrypt'] : null);
+  const encryptAll = flags['encrypt-all'] === true;
+
+  if (encryptField || encryptAll) {
+    const encKey = deriveEncryptionKey(config.mnemonic);
+    if (encryptAll) {
+      for (const k of Object.keys(data)) {
+        if (typeof data[k] === 'string') data[k] = encrypt(data[k], encKey);
+      }
+      console.log('🔒 Encrypted all string fields (AES-256-GCM, key from your mnemonic).');
+    } else {
+      if (typeof data[encryptField] !== 'string') {
+        console.error(`❌ --encrypt: field "${encryptField}" is missing or not a string in --data.`);
+        process.exit(1);
+      }
+      data[encryptField] = encrypt(data[encryptField], encKey);
+      console.log(`🔒 Encrypted field "${encryptField}" (AES-256-GCM, key from your mnemonic).`);
+    }
+  }
+
   // Pass mnemonic directly — submitDocument auto-matches the correct key
   const signingKeyId = parseInt(flags['key-id'] || '1', 10);
 
@@ -231,6 +263,10 @@ async function cmdWrite(flags) {
     );
     console.log('\n✅ Document submitted:');
     console.log(JSON.stringify(result, null, 2));
+    if (encryptField || encryptAll) {
+      console.log('\n🔓 To read it back decrypted: peg-agent read --contract '
+        + `${flags.contract} --type ${flags.type} --decrypt`);
+    }
   } catch (err) {
     console.error(`❌ Write failed: ${err.message}`);
     process.exit(1);
@@ -250,6 +286,20 @@ async function cmdRead(flags, positional) {
     process.exit(1);
   }
 
+  // --decrypt: transparently decrypt any base64 AES-GCM fields using your mnemonic key.
+  // Fields that aren't encrypted (or use a different key) are left as-is.
+  const decryptKey = flags['decrypt'] ? deriveEncryptionKey(config.mnemonic) : null;
+  const maybeDecrypt = (doc) => {
+    if (!decryptKey || !doc || typeof doc !== 'object') return doc;
+    const out = Array.isArray(doc) ? [...doc] : { ...doc };
+    for (const k of Object.keys(out)) {
+      if (typeof out[k] === 'string' && isEncrypted(out[k])) {
+        try { out[k] = decrypt(out[k], decryptKey); } catch { /* leave as-is */ }
+      }
+    }
+    return out;
+  };
+
   // If a document ID is given as positional arg, fetch directly
   if (positional[0]) {
     try {
@@ -257,7 +307,7 @@ async function cmdRead(flags, positional) {
       if (!doc) {
         console.log('Document not found.');
       } else {
-        console.log(JSON.stringify(doc, null, 2));
+        console.log(JSON.stringify(maybeDecrypt(doc), null, 2));
       }
     } catch (err) {
       console.error(`❌ Read failed: ${err.message}`);
@@ -296,7 +346,7 @@ async function cmdRead(flags, positional) {
     } else {
       console.log(`Found ${docs.length} document(s):\n`);
       for (const doc of docs) {
-        console.log(JSON.stringify(doc, null, 2));
+        console.log(JSON.stringify(maybeDecrypt(doc), null, 2));
         console.log('---');
       }
     }
@@ -697,6 +747,10 @@ Commands:
             --type <name>          Document type name (required)
             --data '<json>'        Document data as JSON (required)
             --key-id <n>           Identity key ID to sign with (default: 1)
+            --encrypt[=field]      Encrypt one field before writing (default field:
+                                   "content"). AES-256-GCM, key derived from your
+                                   mnemonic. Only ciphertext touches Platform.
+            --encrypt-all          Encrypt every string field in --data
 
   read      Query documents from a data contract
             --contract <id>        Data contract ID (required)
@@ -704,6 +758,7 @@ Commands:
             --owner <identityId>   Filter by owner (default: your identity)
             --all                  Query all owners
             --limit <n>            Max results (default: 20)
+            --decrypt              Decrypt encrypted fields with your mnemonic key
             [docId]                Fetch specific document by ID
 
   status    Check identity balance and keys
